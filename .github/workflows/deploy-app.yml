@@ -1,0 +1,184 @@
+name: Control operativo Comercial Andina
+
+on:
+  workflow_dispatch:
+    inputs:
+      escenario:
+        description: Escenario operativo a evaluar
+        type: choice
+        options:
+          - inicial
+          - problematico
+          - recuperado
+        default: inicial
+        required: true
+      limite_pedidos:
+        description: Valor de LIMITE_PEDIDOS para el contenedor (5 = correcto, 20 = problemático)
+        type: string
+        default: '5'
+        required: true
+      image_digest:
+        description: Digest exacto opcional (ghcr.io/.../imagen@sha256:...). Si se deja vacío usa la última stable-2.0 publicada por ci.yml
+        type: string
+        default: ''
+        required: false
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: comercial-andina-control-operativo
+  cancel-in-progress: false
+
+jobs:
+  seguridad:
+    name: Resolver imagen y escanear con Trivy
+    runs-on: ubuntu-latest
+
+    outputs:
+      digest: ${{ steps.imagen.outputs.digest }}
+      version: ${{ steps.imagen.outputs.version }}
+
+    steps:
+      - name: Autenticarse en GHCR
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" |
+            docker login ghcr.io \
+              -u "$GITHUB_ACTOR" \
+              --password-stdin
+
+      - name: Resolver digest inmutable de la imagen v2.0
+        id: imagen
+        shell: bash
+        env:
+          INPUT_DIGEST: ${{ inputs.image_digest }}
+        run: |
+          if [[ -n "${INPUT_DIGEST// /}" ]]; then
+            DIGEST_REF="${INPUT_DIGEST// /}"
+            [[ "$DIGEST_REF" =~ ^ghcr\.io/.+@sha256:[a-f0-9]{64}$ ]]
+          else
+            IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+            TAG_REF="${IMAGE}:stable-2.0"
+            RESULTADO=$(docker buildx imagetools inspect "$TAG_REF")
+            ACTUAL=$(awk '$1 == "Digest:" {print $2; exit}' <<< "$RESULTADO")
+            [[ "$ACTUAL" =~ ^sha256:[a-f0-9]{64}$ ]]
+            DIGEST_REF="${IMAGE}@${ACTUAL}"
+          fi
+
+          echo "digest=$DIGEST_REF" >> "$GITHUB_OUTPUT"
+          echo "version=2.0" >> "$GITHUB_OUTPUT"
+          echo "Imagen seleccionada por digest: $DIGEST_REF"
+
+      - name: Escanear vulnerabilidades con Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          version: v0.77.0
+          image-ref: ${{ steps.imagen.outputs.digest }}
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '0'
+
+  control_operativo:
+    name: Control operativo (${{ inputs.escenario }})
+    needs: seguridad
+    runs-on: ubuntu-latest
+
+    env:
+      IMAGE_DIGEST: ${{ needs.seguridad.outputs.digest }}
+      APP_VERSION: ${{ needs.seguridad.outputs.version }}
+      ESCENARIO: ${{ inputs.escenario }}
+      LIMITE_PEDIDOS: ${{ inputs.limite_pedidos }}
+
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Preparar Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Autenticarse en GHCR
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" |
+            docker login ghcr.io \
+              -u "$GITHUB_ACTOR" \
+              --password-stdin
+
+      - name: Descargar y arrancar contenedor con configuración
+        shell: bash
+        run: |
+          [[ "$LIMITE_PEDIDOS" =~ ^[0-9]+$ ]]
+
+          echo "Escenario: $ESCENARIO"
+          echo "Imagen (digest inmutable): $IMAGE_DIGEST"
+          echo "Configuración LIMITE_PEDIDOS=$LIMITE_PEDIDOS"
+
+          docker pull "$IMAGE_DIGEST"
+
+          docker run -d \
+            --name portal-control \
+            -p 127.0.0.1:8080:8080 \
+            -e APP_ENV=test \
+            -e LIMITE_PEDIDOS="$LIMITE_PEDIDOS" \
+            "$IMAGE_DIGEST"
+
+          for intento in {1..20}; do
+            if curl -fsS --max-time 2 http://127.0.0.1:8080/salud > /dev/null 2>&1; then
+              echo "Contenedor disponible en http://127.0.0.1:8080"
+              exit 0
+            fi
+            sleep 1
+          done
+
+          echo "ERROR: El contenedor no respondió a tiempo en /salud" >&2
+          exit 1
+
+      - name: Ejecutar control operativo
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 scripts/medir_portal.py \
+            --url http://127.0.0.1:8080 \
+            --version "$APP_VERSION" \
+            --limite-esperado 5 \
+            --solicitudes 20 \
+            --entorno test | tee resultado_control.json
+
+      - name: Publicar resumen del escenario
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### Control operativo — Escenario: \`$ESCENARIO\`"
+            echo "- **Imagen (digest):** \`$IMAGE_DIGEST\`"
+            echo "- **Versión esperada:** \`$APP_VERSION\`"
+            echo "- **LIMITE_PEDIDOS configurado:** \`$LIMITE_PEDIDOS\`"
+            echo "- **Límite funcional esperado:** \`5\`"
+            echo ""
+            if [ -f resultado_control.json ]; then
+              echo '```json'
+              cat resultado_control.json
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Mostrar logs y limpiar contenedor
+        if: always()
+        shell: bash
+        run: |
+          docker logs portal-control 2>&1 || true
+          docker rm -f portal-control || true

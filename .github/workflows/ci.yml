@@ -464,10 +464,13 @@ jobs:
           TAG="${CHANNEL}-${VERSION}-${GITHUB_SHA:0:12}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 
           REF="${IMAGE}:${TAG}"
+          REF_CANAL="${IMAGE}:${CHANNEL}-${VERSION}"
 
           docker tag portal-pedidos:ci "$REF"
+          docker tag portal-pedidos:ci "$REF_CANAL"
 
           docker push "$REF" | tee "$RUNNER_TEMP/push.log"
+          docker push "$REF_CANAL"
 
           DIGEST=$(sed -nE \
             's/.*digest: (sha256:[a-f0-9]{64}).*/\1/p' \
@@ -485,13 +488,15 @@ jobs:
           cp salida/docker/version.txt salida/referencia/
 
           echo "Imagen publicada: $REF"
+          echo "Etiqueta de canal: $REF_CANAL"
           echo "Referencia exacta: ${IMAGE}@${DIGEST}"
 
           {
             echo "### Imagen publicada"
             echo "- Version: $VERSION"
             echo "- Canal: $CHANNEL"
-            echo "- Etiqueta: $REF"
+            echo "- Etiqueta inmutable: $REF"
+            echo "- Etiqueta de canal: $REF_CANAL"
             echo "- Digest: ${IMAGE}@${DIGEST}"
           } >> "$GITHUB_STEP_SUMMARY"
 
